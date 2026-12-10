@@ -7,11 +7,16 @@ from googleapiclient.http import MediaIoBaseUpload
 
 st.set_page_config(page_title="نظام تسجيل مخالفات السلامة", layout="centered")
 
-# 1. إعداد الاتصال بـ Google Drive عبر OAuth من st.secrets
-SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+# ==========================================
+# 1. إعدادات الاتصال بـ Google Drive و Sheets
+# ==========================================
+SCOPES = [
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/spreadsheets",
+]
 
 @st.cache_resource
-def get_drive_service():
+def get_google_services():
     oauth_info = st.secrets["google_oauth_drive"]
     creds = Credentials(
         token=None,
@@ -21,11 +26,15 @@ def get_drive_service():
         client_secret=oauth_info["client_secret"],
         scopes=SCOPES,
     )
-    return build("drive", "v3", credentials=creds)
+    drive_service = build("drive", "v3", credentials=creds)
+    sheets_service = build("sheets", "v4", credentials=creds)
+    return drive_service, sheets_service
 
 def upload_file_to_drive(uploaded_file, prefix=""):
     """رفع الملف إلى Google Drive وإرجاع رابط المشاهدة"""
-    service = get_drive_service()
+    if uploaded_file is None:
+        return ""
+    drive_service, _ = get_google_services()
     folder_id = st.secrets["google_oauth_drive"].get("folder_id", "")
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -41,89 +50,13 @@ def upload_file_to_drive(uploaded_file, prefix=""):
         resumable=True,
     )
     created_file = (
-        service.files()
+        drive_service.files()
         .create(body=file_metadata, media_body=media, fields="id, webViewLink")
         .execute()
     )
     return created_file.get("webViewLink", "")
 
-# 2. واجهة تسجيل المخالفة
-st.title("تسجيل مخالفة سلامة وصحة مهنية")
-
-violation_types = [
-    "مخالفة مهمات الوقاية الشخصية (PPE)",
-    "ترتيب ونظافة موقع العمل (Housekeeping)",
-    "مخالفة سقالات أو عمل على ارتفاعات",
-    "مخالفة كهرباء أو معدات",
-    "مخالفة تصريح عمل (PTW)",
-    "أعمال ساخنة بدون تصريح",
-    "أخرى",
-]
-
-# الأنواع التي تتطلب صورة تصريح العمل إلزامياً
-PERMIT_REQUIRED_TYPES = [
-    "مخالفة تصريح عمل (PTW)",
-    "أعمال ساخنة بدون تصريح",
-    "مخالفة سقالات أو عمل على ارتفاعات",
-]
-
-violation_type = st.selectbox("نوع المخالفة", violation_types)
-requires_permit = violation_type in PERMIT_REQUIRED_TYPES
-
-with st.form("safety_violation_form", clear_on_submit=True):
-    location = st.text_input("الموقع / المنطقة")
-    contractor = st.text_input("اسم المقاول / الجهة")
-    description = st.text_area("وصف المخالفة")
-
-    # صورة المخالفة (اختيارية أو أساسية حسب رغبتك)
-    violation_photo = st.file_uploader(
-        "صورة المخالفة (اختياري)",
-        type=["png", "jpg", "jpeg"],
-        key="violation_img",
-    )
-
-    # صورة التصريح: تتغير تسميتها وتصبح إلزامية فقط في حالات تصاريح العمل
-    permit_label = (
-        "صورة ورقة التصريح (إلزامي لهذا النوع من المخالفات)"
-        if requires_permit
-        else "صورة ورقة التصريح (اختياري)"
-    )
-    permit_photo = st.file_uploader(
-        permit_label,
-        type=["png", "jpg", "jpeg", "pdf"],
-        key="permit_img",
-    )
-
-    submitted = st.form_submit_button("حفظ وإرسال المخالفة")
-
-# 3. التحقق والرفع عند الضغط على إرسال
-if submitted:
-    if not location.strip() or not description.strip():
-        st.error("يرجى إدخال الموقع ووصف المخالفة أولاً.")
-        st.stop()
-
-    if requires_permit and permit_photo is None:
-        st.error("ارفع أو صوّر ورقة التصريح كإثبات أولاً لأن المخالفة مرتبطة بتصريح عمل.")
-        st.stop()
-
-    try:
-        with st.spinner("جاري رفع المرفقات وحفظ البيانات..."):
-            violation_url = (
-                upload_file_to_drive(violation_photo, prefix="Violation")
-                if violation_photo is not None
-                else ""
-            )
-            permit_url = (
-                upload_file_to_drive(permit_photo, prefix="Permit")
-                if permit_photo is not None
-                else ""
-            )
-
-        st.success("تم تسجيل المخالفة بنجاح!")
-        if violation_url:
-            st.write(f"رابط صورة المخالفة: {violation_url}")
-        if permit_url:
-            st.write(f"رابط صورة التصريح: {permit_url}")
-
-    except Exception as e:
-        st.error(f"حدث خطأ أثناء الاتصال بـ Google Drive: {e}")
+def append_row_to_sheet(row_values):
+    """إضافة صف جديد في Google Sheet"""
+    _, sheets_service = get_google_services()
+    spreadsheet_id = st.secrets["google_oauth_drive"]["spreadsheet_
