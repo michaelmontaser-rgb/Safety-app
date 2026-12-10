@@ -1,7 +1,6 @@
 streamlit
 gspread
 google-auth
+google-api-python-client
 pandas
 pillow
-pytesseract
-pdf2image
