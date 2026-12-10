@@ -1,4 +1,7 @@
 streamlit
-pandas
 gspread
 google-auth
+pandas
+pillow
+pytesseract
+pdf2image
