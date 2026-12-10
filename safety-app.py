@@ -9,12 +9,24 @@ from googleapiclient.http import MediaIoBaseUpload
 
 SHEET_URL = "https://docs.google.com/spreadsheets/d/12iz38XucMF2hXbe-RlDgkAgIeOVwkFbNtOVf__QfvlU/edit?gid=0#gid=0"
 LOG_WORKSHEET_NAME = "Permit_Logs"
+DRAFT_WORKSHEET_NAME = "Draft_State"
 # اختياري: ضع هنا ID مجلد في Google Drive مشارَك مع إيميل الـ Service Account (أو اتركه فارغاً)
 DRIVE_FOLDER_ID = ""
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
+]
+
+PERMIT_TYPES = [
+    "العمل أسفل القطار",
+    "العمل بداخل القطار",
+    "العمل أعلى القطار",
+    "عمل ساخن",
+    "أماكن مغلقة",
+    "عمل على ارتفاعات",
+    "أعمال كهرباء",
+    "أخرى",
 ]
 
 VIOLATION_TYPES = [
@@ -26,17 +38,82 @@ VIOLATION_TYPES = [
     "أخرى",
 ]
 
+DRAFT_KEYS = [
+    "manual_names_input",
+    "permit_number_input",
+    "permit_date_input",
+    "permit_type_select",
+    "violation_choice_select",
+    "custom_violation_input",
+    "violation_notes_input",
+    "draft_front_link",
+    "draft_back_link",
+    "draft_violation_link",
+]
+
 
 def get_credentials():
     creds_info = dict(st.secrets["gcp_service_account"])
     return Credentials.from_service_account_info(creds_info, scopes=SCOPES)
 
 
-def get_or_create_log_worksheet(sheet_url: str, worksheet_name: str):
+def get_or_create_worksheet(sheet_url: str, worksheet_name: str, headers: list[str]):
     creds = get_credentials()
     client = gspread.authorize(creds)
     spreadsheet = client.open_by_url(sheet_url)
 
+    try:
+        ws = spreadsheet.worksheet(worksheet_name)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=worksheet_name, rows=1000, cols=max(len(headers), 10))
+        ws.append_row(headers)
+        return ws
+
+    existing = ws.get_all_values()
+    if not existing:
+        ws.append_row(headers)
+    return ws
+
+
+def load_draft_from_sheet() -> dict:
+    headers = ["updated_at", "field_name", "field_value"]
+    try:
+        ws = get_or_create_worksheet(SHEET_URL, DRAFT_WORKSHEET_NAME, headers)
+        rows = ws.get_all_values()
+        data = {}
+        for row in rows[1:]:
+            if len(row) >= 3 and str(row[1]).strip():
+                data[str(row[1]).strip()] = str(row[2])
+        return data
+    except Exception:
+        return {}
+
+
+def save_draft_to_sheet(state_map: dict):
+    headers = ["updated_at", "field_name", "field_value"]
+    try:
+        ws = get_or_create_worksheet(SHEET_URL, DRAFT_WORKSHEET_NAME, headers)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rows = [[now_str, k, str(v)] for k, v in state_map.items()]
+        ws.clear()
+        ws.append_row(headers)
+        if rows:
+            ws.append_rows(rows, value_input_option="USER_ENTERED")
+    except Exception:
+        pass
+
+
+def clear_draft_in_sheet():
+    headers = ["updated_at", "field_name", "field_value"]
+    try:
+        ws = get_or_create_worksheet(SHEET_URL, DRAFT_WORKSHEET_NAME, headers)
+        ws.clear()
+        ws.append_row(headers)
+    except Exception:
+        pass
+
+
+def load_recent_logs(sheet_url: str, worksheet_name: str, limit: int = 15) -> list[dict]:
     headers = [
         "تاريخ التسجيل",
         "اسم العامل",
@@ -48,23 +125,29 @@ def get_or_create_log_worksheet(sheet_url: str, worksheet_name: str):
         "تفاصيل المخالفة",
         "إثبات صورة المخالفة",
     ]
-
     try:
-        ws = spreadsheet.worksheet(worksheet_name)
-    except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=worksheet_name, rows=1000, cols=len(headers))
-        ws.append_row(headers)
-        return ws
+        ws = get_or_create_worksheet(sheet_url, worksheet_name, headers)
+        rows = ws.get_all_values()
+        if len(rows) <= 1:
+            return []
+        sheet_headers = [str(h).strip() for h in rows[0]]
+        records = []
+        for row in rows[1:]:
+            if not any(str(c).strip() for c in row):
+                continue
+            item = {
+                sheet_headers[i] if i < len(sheet_headers) else f"عمود {i+1}": str(row[i]).strip()
+                for i in range(len(row))
+            }
+            records.append(item)
+        return list(reversed(records[-limit:]))
+    except Exception:
+        return []
 
-    existing = ws.get_all_values()
-    if not existing:
-        ws.append_row(headers)
-    return ws
 
-
-def upload_proof_to_drive(uploaded_file, prefix: str) -> str:
+def upload_proof_to_drive(uploaded_file, prefix: str) -> tuple[str, bool]:
     if not uploaded_file:
-        return ""
+        return "", True
 
     file_bytes = uploaded_file.getvalue()
     mime_type = uploaded_file.type or "image/jpeg"
@@ -102,9 +185,10 @@ def upload_proof_to_drive(uploaded_file, prefix: str) -> str:
             except Exception:
                 pass
 
-        return created.get("webViewLink") or f"DriveFileID:{file_id} ({drive_filename})"
+        link = created.get("webViewLink") or f"DriveFileID:{file_id} ({drive_filename})"
+        return link, True
     except Exception as e:
-        return f"لم يُرفع تلقائياً ({e}) — الملف: {drive_filename}"
+        return f"لم يُرفع تلقائياً ({e}) — الملف: {drive_filename}", False
 
 
 def parse_manual_names(raw_text: str) -> list[str]:
@@ -121,112 +205,24 @@ def parse_manual_names(raw_text: str) -> list[str]:
     return names
 
 
-st.set_page_config(page_title="تسجيل التصاريح والمخالفات", layout="centered")
-st.title("تسجيل التصاريح والمخالفات")
+def init_state_from_draft():
+    if st.session_state.get("draft_initialized"):
+        return
+    saved = load_draft_from_sheet()
 
-# 1. إدخال الأسماء يدوياً
-st.subheader("1. إدخال الأسماء (يدوي)")
-manual_names_input = st.text_area(
-    "اكتب الأسماء يدوياً (اسم واحد أو أكثر مفصول بفاصلة أو سطر جديد)",
-    placeholder="مثال:\nأحمد محمود علي\nمحمد حسن إبراهيم",
-    height=100,
-)
+    st.session_state["manual_names_input"] = saved.get("manual_names_input", "")
+    st.session_state["permit_number_input"] = saved.get("permit_number_input", "")
 
-# 2. رفع / تصوير ورقة التصريح كإثبات
-st.subheader("2. إثبات ورقة التصريح")
-permit_front = st.file_uploader(
-    "صورة / تصوير وش التصريح (إثبات)",
-    type=["png", "jpg", "jpeg", "webp"],
-    key="permit_front_proof",
-)
-if permit_front:
-    st.image(permit_front, caption="إثبات وش التصريح", use_container_width=True)
+    raw_date = saved.get("permit_date_input", "")
+    try:
+        st.session_state["permit_date_input"] = date.fromisoformat(raw_date) if raw_date else date.today()
+    except Exception:
+        st.session_state["permit_date_input"] = date.today()
 
-permit_back = st.file_uploader(
-    "صورة / تصوير ظهر التصريح (اختياري)",
-    type=["png", "jpg", "jpeg", "webp"],
-    key="permit_back_proof",
-)
-if permit_back:
-    st.image(permit_back, caption="إثبات ظهر التصريح", use_container_width=True)
-
-# بيانات التصريح
-permit_number = st.text_input("رقم التصريح", placeholder="مثال: PTW-2026-001")
-permit_date = st.date_input("تاريخ التصريح", value=date.today())
-permit_type = st.selectbox(
-    "نوع التصريح",
-    ["عمل ساخن", "أماكن مغلقة", "عمل على ارتفاعات", "أعمال كهرباء", "أخرى"],
-)
-
-# 3. مخالفة اختيارية
-st.subheader("3. تسجيل مخالفة (اختياري)")
-violation_choice = st.selectbox(
-    "نوع المخالفة",
-    ["لا توجد مخالفة"] + VIOLATION_TYPES,
-)
-
-custom_violation = ""
-if violation_choice == "أخرى":
-    custom_violation = st.text_input(
-        "اكتب نوع المخالفة بنفسك",
-        placeholder="اكتب نوع المخالفة هنا...",
+    saved_permit_type = saved.get("permit_type_select", PERMIT_TYPES[0])
+    st.session_state["permit_type_select"] = (
+        saved_permit_type if saved_permit_type in PERMIT_TYPES else PERMIT_TYPES[0]
     )
 
-violation_notes = st.text_area(
-    "ملاحظات / تفاصيل المخالفة (اختياري)",
-    placeholder="مثال: غير ملتزم بمهمات الوقاية الشخصية...",
-    height=80,
-)
-
-violation_img = st.file_uploader(
-    "صورة المخالفة (اختياري)",
-    type=["png", "jpg", "jpeg", "webp"],
-    key="violation_proof_img",
-)
-if violation_img:
-    st.image(violation_img, caption="صورة المخالفة", use_container_width=True)
-
-if st.button("إضافة للشيت"):
-    names_list = parse_manual_names(manual_names_input)
-    if not names_list:
-        st.error("اكتب اسماً واحداً على الأقل أولاً.")
-    elif not permit_front and not permit_back:
-        st.error("ارفع أو صوّر ورقة التصريح كإثبات أولاً.")
-    else:
-        with st.spinner("جاري رفع الإثبات وإضافة الأسماء إلى الشيت..."):
-            front_link = upload_proof_to_drive(permit_front, "PermitFront") if permit_front else ""
-            back_link = upload_proof_to_drive(permit_back, "PermitBack") if permit_back else ""
-            permit_proof_value = " | ".join([x for x in [front_link, back_link] if x])
-
-            if violation_choice == "لا توجد مخالفة":
-                final_violation = "لا توجد مخالفة"
-            elif violation_choice == "أخرى":
-                final_violation = custom_violation.strip() or "أخرى"
-            else:
-                final_violation = violation_choice
-
-            violation_proof_value = (
-                upload_proof_to_drive(violation_img, "ViolationProof") if violation_img else ""
-            )
-
-            try:
-                ws = get_or_create_log_worksheet(SHEET_URL, LOG_WORKSHEET_NAME)
-                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                rows_to_add = [
-                    [
-                        now_str,
-                        person_name,
-                        permit_number.strip(),
-                        str(permit_date),
-                        permit_type,
-                        permit_proof_value,
-                        final_violation,
-                        violation_notes.strip(),
-                        violation_proof_value,
-                    ]
-                    for person_name in names_list
-                ]
-                ws.append_rows(rows_to_add, value_input_option="USER_ENTERED")
-                st.success(f"تمت إضافة {len(rows_to_add)} اسم مع إثبات التصريح إلى تبويب ({LOG_WORKSHEET_NAME}) في الشيت.")
-            except Exception as e:
-                st.error(f"حدث خطأ أثناء الإضافة للشيت: {e}")
+    violation_options = ["لا توجد مخالفة"] + VIOLATION_TYPES
+    saved
