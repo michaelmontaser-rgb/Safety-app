@@ -59,4 +59,4 @@ def upload_file_to_drive(uploaded_file, prefix=""):
 def append_row_to_sheet(row_values):
     """إضافة صف جديد في Google Sheet"""
     _, sheets_service = get_google_services()
-    spreadsheet_id = st.secrets["google_oauth_drive"]["spreadsheet_
+spreadsheet_id = st.secrets["google_oauth_drive"]["spreadsheet_id"]
