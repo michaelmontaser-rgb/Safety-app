@@ -95,9 +95,37 @@ def load_employees_from_sheet(sheet_url: str, worksheet_name: str) -> list[dict]
 
 def search_employees(query: str, employees: list[dict]) -> list[dict]:
     if not query or not query.strip():
-        return employees
+        return []
     norm_query = normalize_text(query)
     return [emp for emp in employees if norm_query in emp["search_key"]]
+
+
+def employee_lookup_widget(label: str, input_key: str, select_key: str, all_employees: list[dict]) -> dict | None:
+    typed = st.text_input(
+        label,
+        key=input_key,
+        placeholder="اكتب أي جزء من الاسم ليظهر لك من الشيت...",
+    )
+    if not typed.strip():
+        return None
+
+    matches = search_employees(typed, all_employees)
+    if not matches:
+        st.caption("لا يوجد اسم مطابق في الشيت بعد — يمكنك تعديل الكتابة أو استخدام الاسم كما كتبته.")
+        return {
+            "display_name": typed.strip(),
+            "title": "",
+            "matched_in_sheet": False,
+        }
+
+    options = {
+        f"{m['display_name']}" + (f" — {m['title']}" if m["title"] else ""): m
+        for m in matches
+    }
+    chosen_label = st.selectbox("اختر الاسم الصحيح من الاقتراحات", list(options.keys()), key=select_key)
+    chosen = dict(options[chosen_label])
+    chosen["matched_in_sheet"] = True
+    return chosen
 
 
 st.set_page_config(page_title="Safety Permit App", layout="wide")
@@ -107,37 +135,18 @@ if st.button("تحديث البيانات من الشيت"):
     st.cache_data.clear()
     st.rerun()
 
-# 1. البحث واختيار العامل
-st.subheader("1. البحث عن عامل")
 try:
     all_employees = load_employees_from_sheet(SHEET_URL, WORKSHEET_NAME)
 except Exception as e:
     st.error(f"تعذر قراءة بيانات العاملين من Google Sheets: {e}")
     st.stop()
 
-query = st.text_input(
-    "اكتب أي جزء من الاسم (الأول، الأوسط، أو الأخير)",
-    placeholder="مثال: عماد، العسوي، عبدالرحمن، حسين...",
-)
+st.session_state.setdefault("permit_names", [])
+st.session_state.setdefault("ocr_extracted_text", "")
+st.session_state.setdefault("saved_records", [])
 
-matches = search_employees(query, all_employees)
-
-selected_emp = None
-if matches:
-    options = {
-        f"{m['display_name']}" + (f" — {m['title']}" if m["title"] else ""): m
-        for m in matches
-    }
-    selected_label = st.selectbox("الأسماء المقترحة", list(options.keys()))
-    selected_emp = options[selected_label]
-    st.success(f"العامل المختار: {selected_emp['display_name']}")
-else:
-    st.warning("لا توجد أسماء مطابقة لبحثك.")
-
-st.divider()
-
-# 2. تصوير / رفع صور التصريح (الوش والظهر)
-st.subheader("2. تصوير أو رفع صور التصريح (الوش والظهر)")
+# 1. تصوير / رفع صور التصريح وتعديل الأسماء الموجودة في التصريح
+st.subheader("1. تصوير التصريح وتعديل / مطابقة الأسماء اللي فيه")
 col_front, col_back = st.columns(2)
 
 with col_front:
@@ -158,10 +167,7 @@ with col_back:
     if back_img:
         st.image(back_img, caption="ظهر التصريح", use_container_width=True)
 
-if "ocr_extracted_text" not in st.session_state:
-    st.session_state["ocr_extracted_text"] = ""
-
-if st.button("استخراج النص من الصور (OCR)"):
+if st.button("قراءة النص من الصور (للمساعدة فقط)"):
     texts = []
     if front_img:
         t_front = extract_text_from_image(front_img)
@@ -174,28 +180,69 @@ if st.button("استخراج النص من الصور (OCR)"):
 
     if texts:
         st.session_state["ocr_extracted_text"] = "\n\n".join(texts)
-        st.success("تم استخراج النص بنجاح، يمكنك مراجعته أو تعديله بالأسفل.")
+        st.info("تم استخراج محاولة أولية للنص — راجع وعدّل الأسماء أو الملاحظات بالأسفل لأن خط اليد قد يحتاج تصحيح.")
     else:
-        st.warning("ارفع صورة الوش أو الظهر أولاً قبل الاستخراج.")
+        st.warning("ارفع صورة الوش أو الظهر أولاً.")
+
+extracted_notes = st.text_area(
+    "النص المستخرج / تعديل الأسماء والملاحظات اللي في التصريح",
+    value=st.session_state["ocr_extracted_text"],
+    height=110,
+)
+
+st.markdown("**إضافة أو تصحيح أسماء الأشخاص المذكورين في التصريح:**")
+permit_candidate = employee_lookup_widget(
+    "اكتب اسم الشخص الموجود في التصريح لتصحيحه أو اختياره",
+    input_key="permit_name_search",
+    select_key="permit_name_select",
+    all_employees=all_employees,
+)
+
+if permit_candidate and st.button("إضافة الاسم لقائمة التصريح"):
+    name_val = permit_candidate["display_name"]
+    if name_val not in [x["الاسم"] for x in st.session_state["permit_names"]]:
+        st.session_state["permit_names"].append({
+            "الاسم": name_val,
+            "الوظيفة": permit_candidate.get("title", ""),
+        })
+        st.success(f"تمت إضافة: {name_val}")
+
+if st.session_state["permit_names"]:
+    st.markdown("**الأسماء المعتمدة في هذا التصريح:**")
+    for i, item in enumerate(st.session_state["permit_names"]):
+        c1, c2 = st.columns([5, 1])
+        with c1:
+            role_txt = f" — {item['الوظيفة']}" if item.get("الوظيفة") else ""
+            st.write(f"• {item['الاسم']}{role_txt}")
+        with c2:
+            if st.button("حذف", key=f"del_permit_name_{i}"):
+                st.session_state["permit_names"].pop(i)
+                st.rerun()
 
 st.divider()
 
-# 3. إضافة التصريح والمخالفة (اختياري)
-st.subheader("3. إضافة التصريح والمخالفة (المخالفة اختيارية)")
-
+# 2. بيانات التصريح
+st.subheader("2. بيانات التصريح")
 permit_number = st.text_input("رقم التصريح", placeholder="مثال: PTW-2026-001")
 permit_date = st.date_input("تاريخ التصريح", value=date.today())
 permit_type = st.selectbox(
     "نوع التصريح",
     ["عمل ساخن (Hot Work)", "أماكن مغلقة (Confined Space)", "عمل على ارتفاعات", "أعمال كهرباء", "أخرى"],
 )
-extracted_notes = st.text_area(
-    "النص المستخرج / ملاحظات التصريح",
-    value=st.session_state["ocr_extracted_text"],
-    height=120,
-)
 
-with st.expander("إضافة مخالفة (اختياري)", expanded=True):
+st.divider()
+
+# 3. تسجيل مخالفة (اختياري) — اكتب اسم الشخص وهتظهر اقتراحاته فوراً
+st.subheader("3. تسجيل مخالفة (اختياري)")
+
+with st.expander("إضافة مخالفة على شخص (اختياري)", expanded=True):
+    violator = employee_lookup_widget(
+        "اكتب اسم الشخص المخالف ليظهر لك من الشيت",
+        input_key="violator_name_search",
+        select_key="violator_name_select",
+        all_employees=all_employees,
+    )
+
     violation_choice = st.selectbox(
         "نوع المخالفة",
         ["لا توجد مخالفة"] + VIOLATION_TYPES,
@@ -209,9 +256,9 @@ with st.expander("إضافة مخالفة (اختياري)", expanded=True):
         )
 
     violation_details = st.text_area(
-        "تفاصيل إضافية عن المخالفة (اختياري)",
-        placeholder="مثال: لم يلتزم بارتداء الخوذة أو الحزام أثناء العمل...",
-        height=90,
+        "تفاصيل المخالفة (اختياري)",
+        placeholder="مثال: غير ملتزم بمهمات الوقاية الشخصية...",
+        height=85,
     )
 
     violation_photo = st.file_uploader(
@@ -223,29 +270,31 @@ with st.expander("إضافة مخالفة (اختياري)", expanded=True):
         st.image(violation_photo, caption="صورة المخالفة", use_container_width=True)
 
 if st.button("حفظ التصريح"):
-    if not selected_emp:
-        st.error("اختر العامل أولاً من قسم البحث.")
+    permit_names_str = "، ".join([x["الاسم"] for x in st.session_state["permit_names"]])
+    violator_name = violator["display_name"] if violator else ""
+    violator_title = violator.get("title", "") if violator else ""
+
+    if violation_choice == "لا توجد مخالفة":
+        final_violation_type = "لا توجد مخالفة"
+    elif violation_choice == "أخرى":
+        final_violation_type = custom_violation_text.strip() or "أخرى (غير محددة)"
     else:
-        if violation_choice == "لا توجد مخالفة":
-            final_violation_type = "لا توجد مخالفة"
-        elif violation_choice == "أخرى":
-            final_violation_type = custom_violation_text.strip() or "أخرى (غير محددة)"
-        else:
-            final_violation_type = violation_choice
+        final_violation_type = violation_choice
 
-        st.session_state.setdefault("saved_records", []).append({
-            "العامل": selected_emp["display_name"],
-            "الوظيفة": selected_emp["title"],
-            "رقم التصريح": permit_number.strip(),
-            "التاريخ": str(permit_date),
-            "نوع التصريح": permit_type,
-            "نوع المخالفة": final_violation_type,
-            "تفاصيل المخالفة": violation_details.strip(),
-            "صورة مخالفة مرفقة": "نعم" if violation_photo else "لا",
-            "النص المستخرج": extracted_notes.strip(),
-        })
-        st.success("تم حفظ التصريح بنجاح.")
+    st.session_state["saved_records"].append({
+        "رقم التصريح": permit_number.strip(),
+        "التاريخ": str(permit_date),
+        "نوع التصريح": permit_type,
+        "أسماء التصريح": permit_names_str,
+        "المخالف": violator_name,
+        "وظيفة المخالف": violator_title,
+        "نوع المخالفة": final_violation_type,
+        "تفاصيل المخالفة": violation_details.strip(),
+        "صورة مخالفة مرفقة": "نعم" if violation_photo else "لا",
+        "النص / ملاحظات التصريح": extracted_notes.strip(),
+    })
+    st.success("تم حفظ التصريح بنجاح.")
 
-if st.session_state.get("saved_records"):
+if st.session_state["saved_records"]:
     st.markdown("### السجلات المضافة في هذه الجلسة")
     st.dataframe(st.session_state["saved_records"], use_container_width=True)
