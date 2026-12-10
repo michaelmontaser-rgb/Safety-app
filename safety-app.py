@@ -13,7 +13,6 @@ SCOPES = [
 
 
 def normalize_text(text: str) -> str:
-    """توحيد بعض الحروف العربية وتصغير الإنجليزية لتسهيل البحث."""
     if not text:
         return ""
     text = str(text).strip().lower()
@@ -24,7 +23,6 @@ def normalize_text(text: str) -> str:
     return text
 
 
-@st.cache_data(ttl=60)
 @st.cache_data(ttl=15)
 def load_employees_from_sheet(sheet_url: str, worksheet_name: str) -> list[dict]:
     creds_info = dict(st.secrets["gcp_service_account"])
@@ -46,7 +44,11 @@ def load_employees_from_sheet(sheet_url: str, worksheet_name: str) -> list[dict]
         if not any(cells):
             continue
 
-        row_map = {headers[i]: cells[i] for i in range(min(len(headers), len(cells))) if headers[i]}
+        row_map = {
+            headers[i]: cells[i]
+            for i in range(min(len(headers), len(cells)))
+            if headers[i]
+        }
         name_ar = row_map.get("الاسم", "")
         name_en = row_map.get("Name", "")
         title = row_map.get("Title", "")
@@ -67,3 +69,44 @@ def load_employees_from_sheet(sheet_url: str, worksheet_name: str) -> list[dict]
         })
 
     return employees
+
+
+def search_employees(query: str, employees: list[dict]) -> list[dict]:
+    if not query or not query.strip():
+        return employees
+    norm_query = normalize_text(query)
+    return [emp for emp in employees if norm_query in emp["search_key"]]
+
+
+st.set_page_config(page_title="Safety Permit App", layout="wide")
+st.title("نظام إدارة تصاريح السلامة")
+
+if st.button("تحديث البيانات من الشيت"):
+    st.cache_data.clear()
+    st.rerun()
+
+st.subheader("البحث عن عامل")
+
+try:
+    all_employees = load_employees_from_sheet(SHEET_URL, WORKSHEET_NAME)
+except Exception as e:
+    st.error(f"تعذر قراءة بيانات العاملين من Google Sheets: {e}")
+    st.stop()
+
+query = st.text_input(
+    "اكتب أي جزء من الاسم (الأول، الأوسط، أو الأخير)",
+    placeholder="مثال: عماد، العسوي، عبدالرحمن، حسين...",
+)
+
+matches = search_employees(query, all_employees)
+
+if matches:
+    options = {
+        f"{m['display_name']}" + (f" — {m['title']}" if m["title"] else ""): m
+        for m in matches
+    }
+    selected_label = st.selectbox("الأسماء المقترحة", list(options.keys()))
+    selected_emp = options[selected_label]
+    st.success(f"تم اختيار: {selected_emp['display_name']}")
+else:
+    st.warning("لا توجد أسماء مطابقة لبحثك.")
